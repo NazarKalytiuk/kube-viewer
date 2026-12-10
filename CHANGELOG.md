@@ -5,6 +5,8 @@ Each release section becomes the GitHub Release notes and the "What’s new" tex
 
 ## Unreleased
 
+## 0.2.0 — 2026-12-10
+
 - Port forwarding: forward a local port to a pod or a Service from the Status tab of its details. Pick a declared port (or any port of a pod), and a local port or any free one.
   - Forwards listen on localhost only and keep running while you browse other objects and contexts, until you stop them.
   - The sidebar lists them, with the pod they reach, open connections and the last error, plus **Open in browser** and **Stop**.
