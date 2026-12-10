@@ -1,8 +1,17 @@
-# Weekly dependency updates, grouped so each ecosystem opens at most one PR.
+# Weekly dependency updates, grouped so each ecosystem opens at most one PR,
+# plus one PR for Tauri across both ecosystems.
 # Versions younger than 3 days are skipped: compromised releases are usually
 # caught and yanked within that window (security updates are not delayed).
+# pnpm applies the same rule locally (minimumReleaseAge in pnpm-workspace.yaml).
 # Solid stays on 1.x until vite-plugin-solid, TanStack Virtual and Kobalte support 2.x (see CLAUDE.md).
 version: 2
+
+# `tauri build` refuses Rust crates and npm packages of Tauri on different
+# major.minor versions, so they must update together, in one PR.
+multi-ecosystem-groups:
+  tauri:
+    schedule: { interval: weekly }
+
 updates:
   - package-ecosystem: github-actions
     directory: /
@@ -16,14 +25,31 @@ updates:
     schedule: { interval: weekly }
     cooldown: { default-days: 3 }
     groups:
-      npm: { patterns: ["*"], update-types: [minor, patch] }
+      npm: { patterns: ["*"], exclude-patterns: ["@tauri-apps/*"], update-types: [minor, patch] }
     ignore:
       - dependency-name: solid-js
-        update-types: [version-update:semver-major]
+        update-types: ["version-update:semver-major"]
 
   - package-ecosystem: cargo
     directory: /src-tauri
     schedule: { interval: weekly }
     cooldown: { default-days: 3 }
     groups:
-      cargo: { patterns: ["*"], update-types: [minor, patch] }
+      cargo: { patterns: ["*"], exclude-patterns: ["tauri", "tauri-*"], update-types: [minor, patch] }
+    ignore:
+      # k8s-openapi's timestamps are jiff types: jiff must stay on the version
+      # k8s-openapi uses (0.2), and moves only together with k8s-openapi.
+      - dependency-name: jiff
+        versions: [">= 0.3"]
+
+  - package-ecosystem: npm
+    directory: /
+    cooldown: { default-days: 3 }
+    multi-ecosystem-group: tauri
+    patterns: ["@tauri-apps/*"]
+
+  - package-ecosystem: cargo
+    directory: /src-tauri
+    cooldown: { default-days: 3 }
+    multi-ecosystem-group: tauri
+    patterns: ["tauri", "tauri-*"]
