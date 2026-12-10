@@ -46,6 +46,11 @@ Later versions arrive through the in-app updater, found in the sidebar footer. I
     - *Full log from cluster* streams straight to disk (constant memory, merged by time across containers, progress and cancel).
     - *Loaded lines* saves exactly what is shown, filter included.
     - Both offer UTC / local / no time and an optional `[container]` prefix, write atomically (`.partial` then rename), and offer *Show in Finder*.
+- **Port forwarding** to a pod or a Service, from the Status tab:
+  - Declared TCP ports are offered (pods also take any port); the local port is the same number, one you choose, or any free one.
+  - Listens on `localhost` only (127.0.0.1 and ::1), never on other interfaces. A port already taken is reported up front.
+  - Forwards keep running while you browse, until stopped. The sidebar lists them with open connections, the last error, **Open in browser** and **Stop**.
+  - A Service forward goes to a ready pod behind it, and moves to another one when that pod goes away.
 - Secrets are masked everywhere, including the `last-applied-configuration` annotation. Values are fetched only when you click **Reveal values**.
 - RBAC-friendly. If listing namespaces is forbidden, the app falls back to the context's namespace and lets you type one. Errors never lock you out of switching contexts.
 
@@ -64,7 +69,8 @@ kube::runtime::watcher ─► ViewStore            RowWindow: cache of visible r
 
 - **Data stays in Rust.** Only the visible window (~60–120 rows) crosses IPC.
 - **Change notifications are coalesced** into one update per 100 ms (detail: 250 ms, logs: 50 ms batches of up to 2,000 lines). Cluster churn therefore never floods the UI.
-- **Every subscription is a task in a registry.** It is closed when the component unmounts or the context changes, and on webview reload (`reset_subscriptions`).
+- **Every subscription is a task in a registry.** It is closed when the component unmounts or the context changes, and on webview reload (`reset_subscriptions`). Port forwards are the exception to the first two: they run until stopped.
+- **Port forwards** open one `pods/portforward` WebSocket per accepted connection, like `kubectl port-forward`.
 - **Measured on a real cluster** (kind, release build, 100k ConfigMaps):
 
   | Measurement | Time |
@@ -131,7 +137,6 @@ A tag like `v0.2.0-beta.1` is published as a pre-release. The updater never offe
 
 - Write actions (scale, restart, delete, edit)
 - `exec` into pods
-- Port-forward
 - CRDs
 - Metrics
 - Developer ID signing and notarization (the pipeline is ready; it needs an Apple Developer account)

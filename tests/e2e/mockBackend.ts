@@ -29,6 +29,12 @@ export function installMockBackend(options: MockOptions) {
     phase: "loading" | "following";
   };
   const logSessions = new Map<number, LogSession>();
+  type Forward = { localPort: number; pod: string; podPort: number; channel: { id: number } };
+  const forwards = new Map<number, Forward>();
+  /** Local ports used by other programs. */
+  const busyPorts = new Set([3000]);
+  /** Next port handed out for "any free port". */
+  let nextFreePort = 49152;
   const calls: { cmd: string; args: Record<string, any> }[] = [];
   /** Delay of every command, like a real IPC round trip (off by default). */
   let latencyMs = 0;
@@ -171,6 +177,10 @@ export function installMockBackend(options: MockOptions) {
             { name: "app", init: false },
             { name: "sidecar", init: false },
           ],
+          ports: [
+            { port: 8080, name: "http", container: "app", target: null },
+            { port: 9090, name: "metrics", container: "sidecar", target: null },
+          ],
           yaml: `apiVersion: v1\nkind: Pod\nmetadata:\n  name: ${name}\n  namespace: ${namespace}\n`,
         },
       });
@@ -263,6 +273,19 @@ export function installMockBackend(options: MockOptions) {
     default_log_path: ({ fileName }) => `/Users/test/Downloads/${fileName}`,
     "plugin:dialog|save": ({ options }) => options.defaultPath,
     "plugin:opener|reveal_item_in_dir": () => null,
+    "plugin:opener|open_url": () => null,
+    start_port_forward: ({ request, onStatus }) => {
+      const taken = new Set([...busyPorts, ...[...forwards.values()].map((f) => f.localPort)]);
+      if (request.localPort !== 0 && taken.has(request.localPort)) {
+        throw { code: "port_unavailable", message: `local port ${request.localPort} is already in use (127.0.0.1:${request.localPort})` };
+      }
+      const localPort = request.localPort || nextFreePort++;
+      const pod = request.kind === "service" ? `${request.name}-7d9f8-x2k4p` : request.name;
+      const id = nextSub++;
+      forwards.set(id, { localPort, pod, podPort: request.remotePort, channel: onStatus });
+      send(onStatus, { pod, podPort: request.remotePort, active: 0, total: 0, error: null });
+      return { id, localPort };
+    },
     "plugin:app|version": () => "0.1.0",
     "plugin:updater|check": () =>
       options.update
@@ -298,6 +321,7 @@ export function installMockBackend(options: MockOptions) {
     close_subscription: ({ id }) => {
       views.delete(id);
       logSessions.delete(id);
+      forwards.delete(id);
       return null;
     },
     reveal_secret: () => ({}),
@@ -323,6 +347,13 @@ export function installMockBackend(options: MockOptions) {
   (window as any).__KV_MOCK__ = {
     views,
     calls,
+    forwards,
+    /** Reports a failed connection on every running forward. */
+    failForwards(message: string) {
+      for (const f of forwards.values()) {
+        send(f.channel, { pod: f.pod, podPort: f.podPort, active: 0, total: 1, error: { code: "forward_failed", message } });
+      }
+    },
     /** Delays every command by `ms` from now on. */
     setLatency(ms: number) {
       latencyMs = ms;

@@ -8,12 +8,14 @@ use k8s_openapi::api::core::v1::{
 };
 use k8s_openapi::api::networking::v1::Ingress;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::LabelSelector;
+use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
 use kube::ResourceExt;
 use serde::Serialize;
 
 use super::rows::{RowSource, access_mode_short, node_roles, pod_summary, seconds};
 use super::yaml::{display_value, to_yaml};
 use crate::error::AppResult;
+use crate::portforward::{is_tcp, service_selector, serving_containers};
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -47,6 +49,19 @@ pub struct ContainerRef {
     pub init: bool,
 }
 
+/// A TCP port that can be forwarded.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct PortRef {
+    /// Container port (pods) or Service port.
+    pub port: u16,
+    pub name: Option<String>,
+    /// Pods: the container that declares the port.
+    pub container: Option<String>,
+    /// Services: the port on the pods that traffic goes to (number or name).
+    pub target: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Detail {
@@ -61,6 +76,8 @@ pub struct Detail {
     pub conditions: Vec<Condition>,
     /// Pods only: containers whose logs can be streamed.
     pub containers: Vec<ContainerRef>,
+    /// Pods and Services: declared TCP ports that can be forwarded.
+    pub ports: Vec<PortRef>,
     pub yaml: String,
 }
 
@@ -72,6 +89,9 @@ pub trait DetailSource: RowSource {
         Vec::new()
     }
     fn containers(&self) -> Vec<ContainerRef> {
+        Vec::new()
+    }
+    fn ports(&self) -> Vec<PortRef> {
         Vec::new()
     }
 }
@@ -96,6 +116,7 @@ pub fn build_detail<K: DetailSource>(obj: &K) -> AppResult<Detail> {
         sections: obj.sections(),
         conditions: obj.conditions(),
         containers: obj.containers(),
+        ports: obj.ports(),
         yaml: to_yaml(&display)?,
     })
 }
@@ -117,6 +138,13 @@ fn section(title: &str, fields: impl IntoIterator<Item = Option<Field>>) -> Sect
 
 fn opt_num<T: ToString>(v: Option<T>) -> String {
     v.map(|n| n.to_string()).unwrap_or_else(|| "0".into())
+}
+
+fn int_or_string(v: &IntOrString) -> String {
+    match v {
+        IntOrString::Int(i) => i.to_string(),
+        IntOrString::String(s) => s.clone(),
+    }
 }
 
 fn selector_text(sel: Option<&LabelSelector>) -> String {
@@ -292,6 +320,24 @@ impl DetailSource for Pod {
         });
         main.chain(init).collect()
     }
+
+    fn ports(&self) -> Vec<PortRef> {
+        let Some(spec) = &self.spec else {
+            return Vec::new();
+        };
+        serving_containers(spec)
+            .flat_map(|c| c.ports.iter().flatten().map(move |p| (c, p)))
+            .filter(|(_, p)| is_tcp(p.protocol.as_deref()))
+            .filter_map(|(c, p)| {
+                Some(PortRef {
+                    port: u16::try_from(p.container_port).ok()?,
+                    name: p.name.clone(),
+                    container: Some(c.name.clone()),
+                    target: None,
+                })
+            })
+            .collect()
+    }
 }
 
 impl DetailSource for Deployment {
@@ -463,14 +509,7 @@ impl DetailSource for Service {
                 ports
                     .iter()
                     .map(|p| {
-                        let target = p.target_port.as_ref().map(|t| match t {
-                            k8s_openapi::apimachinery::pkg::util::intstr::IntOrString::Int(i) => {
-                                i.to_string()
-                            }
-                            k8s_openapi::apimachinery::pkg::util::intstr::IntOrString::String(
-                                s,
-                            ) => s.clone(),
-                        });
+                        let target = p.target_port.as_ref().map(int_or_string);
                         format!(
                             "{}{} → {}/{}",
                             p.name
@@ -509,6 +548,30 @@ impl DetailSource for Service {
                 ),
             ],
         )]
+    }
+
+    /// Only Services with pods behind them can be forwarded.
+    fn ports(&self) -> Vec<PortRef> {
+        if service_selector(self).is_none() {
+            return Vec::new();
+        }
+        self.spec
+            .iter()
+            .flat_map(|s| s.ports.iter().flatten())
+            .filter(|p| is_tcp(p.protocol.as_deref()))
+            .filter_map(|p| {
+                Some(PortRef {
+                    port: u16::try_from(p.port).ok()?,
+                    name: p.name.clone(),
+                    container: None,
+                    target: Some(
+                        p.target_port
+                            .as_ref()
+                            .map_or_else(|| p.port.to_string(), int_or_string),
+                    ),
+                })
+            })
+            .collect()
     }
 }
 
@@ -876,6 +939,78 @@ mod tests {
         assert_eq!(detail.conditions[0].type_, "Ready");
         assert!(detail.sections.iter().any(|s| s.title == "Container app"));
         assert!(detail.yaml.contains("nginx:1.29"));
+    }
+
+    #[test]
+    fn pod_ports_are_tcp_ports_of_serving_containers() {
+        let pod: Pod = serde_json::from_value(json!({
+            "metadata": { "name": "web" },
+            "spec": {
+                "containers": [{ "name": "app", "ports": [
+                    { "name": "http", "containerPort": 8080 },
+                    { "name": "dns", "containerPort": 53, "protocol": "UDP" }
+                ] }],
+                "initContainers": [
+                    { "name": "setup", "ports": [{ "containerPort": 9000 }] },
+                    { "name": "proxy", "restartPolicy": "Always", "ports": [{ "containerPort": 15000, "protocol": "TCP" }] }
+                ]
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            build_detail(&pod).unwrap().ports,
+            vec![
+                PortRef {
+                    port: 8080,
+                    name: Some("http".into()),
+                    container: Some("app".into()),
+                    target: None,
+                },
+                PortRef {
+                    port: 15000,
+                    name: None,
+                    container: Some("proxy".into()),
+                    target: None,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn service_ports_need_pods_behind_the_service() {
+        let ports = json!([
+            { "name": "http", "port": 80, "targetPort": "web" },
+            { "port": 9090 },
+            { "name": "dns", "port": 53, "protocol": "UDP" }
+        ]);
+        let with_selector: Service = serde_json::from_value(json!({
+            "metadata": { "name": "web" },
+            "spec": { "selector": { "app": "web" }, "ports": ports }
+        }))
+        .unwrap();
+        assert_eq!(
+            build_detail(&with_selector).unwrap().ports,
+            vec![
+                PortRef {
+                    port: 80,
+                    name: Some("http".into()),
+                    container: None,
+                    target: Some("web".into()),
+                },
+                PortRef {
+                    port: 9090,
+                    name: None,
+                    container: None,
+                    target: Some("9090".into()),
+                },
+            ]
+        );
+        let without_selector: Service = serde_json::from_value(json!({
+            "metadata": { "name": "external" },
+            "spec": { "ports": ports }
+        }))
+        .unwrap();
+        assert!(build_detail(&without_selector).unwrap().ports.is_empty());
     }
 
     #[test]

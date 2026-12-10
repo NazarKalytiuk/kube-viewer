@@ -5,6 +5,7 @@ pub mod commands;
 pub mod error;
 pub mod kubeconfig;
 pub mod logs;
+pub mod portforward;
 pub mod resources;
 pub mod shell_env;
 pub mod subscriptions;
@@ -46,6 +47,7 @@ pub fn run() {
             commands::copy_log_lines,
             commands::download_logs,
             commands::default_log_path,
+            commands::start_port_forward,
             commands::close_subscription,
             commands::reset_subscriptions,
             commands::reveal_secret,

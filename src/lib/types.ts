@@ -8,6 +8,9 @@ export type ErrorCode =
   | "not_found"
   | "api"
   | "invalid_request"
+  | "port_unavailable"
+  | "target_unavailable"
+  | "forward_failed"
   | "internal";
 
 export interface AppError {
@@ -149,6 +152,17 @@ export interface ContainerRef {
   init: boolean;
 }
 
+/** A TCP port that can be forwarded. */
+export interface PortRef {
+  /** Container port (pods) or Service port. */
+  port: number;
+  name: string | null;
+  /** Pods: the container that declares the port. */
+  container: string | null;
+  /** Services: the port on the pods that traffic goes to (number or name). */
+  target: string | null;
+}
+
 export interface Detail {
   name: string;
   namespace: string | null;
@@ -160,6 +174,8 @@ export interface Detail {
   sections: Section[];
   conditions: Condition[];
   containers: ContainerRef[];
+  /** Pods and Services: declared TCP ports that can be forwarded. */
+  ports: PortRef[];
   yaml: string;
 }
 
@@ -253,4 +269,34 @@ export interface SaveResult {
   path: string;
   lines: number;
   bytes: number;
+}
+
+export type ForwardKind = "pod" | "service";
+
+export interface ForwardRequest {
+  namespace: string;
+  kind: ForwardKind;
+  name: string;
+  /** A container port of the pod, or a port of the Service. */
+  remotePort: number;
+  /** Local port to listen on; 0 picks a free one. */
+  localPort: number;
+}
+
+export interface ForwardOpened {
+  id: number;
+  localPort: number;
+}
+
+export interface ForwardStatus {
+  /** Pod that new connections go to. */
+  pod: string;
+  /** Port on that pod. */
+  podPort: number;
+  /** Open connections. */
+  active: number;
+  /** Connections accepted so far. */
+  total: number;
+  /** Last failed connection; cleared when a later one succeeds. */
+  error: AppError | null;
 }

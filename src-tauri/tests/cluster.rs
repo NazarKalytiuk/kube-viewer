@@ -11,9 +11,12 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use futures::{StreamExt, TryStreamExt};
-use k8s_openapi::api::core::v1::{ConfigMap, Namespace, Pod};
+use k8s_openapi::api::apps::v1::Deployment;
+use k8s_openapi::api::core::v1::{ConfigMap, Namespace, Pod, Service};
 use kube::api::{DeleteParams, ListParams, LogParams, ObjectMeta, PostParams};
-use kube::{Api, Client};
+use kube::{Api, Client, ResourceExt};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 
 use kube_viewer_lib::cluster::Clusters;
@@ -21,6 +24,9 @@ use kube_viewer_lib::logs::download::{DownloadEvent, DownloadRequest, run_downlo
 use kube_viewer_lib::logs::session::{LogPhase, LogRequest, LogStatus, run_log_session};
 use kube_viewer_lib::logs::store::LogStore;
 use kube_viewer_lib::logs::timefmt::TimeMode;
+use kube_viewer_lib::portforward::{
+    Forward, ForwardRequest, ForwardStatus, TargetKind, run_forward,
+};
 use kube_viewer_lib::resources::{ResourceKind, columns_for};
 use kube_viewer_lib::view::detail::{DetailEvent, run_detail};
 use kube_viewer_lib::view::store::ViewStore;
@@ -455,6 +461,249 @@ async fn logs_follow_merges_containers_and_survives_restarts() {
         content.contains("[sidecar] sidecar line=0\n"),
         "sidecar history missing"
     );
+}
+
+/// Sends one HTTP/1.1 request to a local port and returns the response.
+async fn http_get(port: u16, path: &str) -> std::io::Result<String> {
+    tokio::time::timeout(TIMEOUT, async {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).await?;
+        let request =
+            format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        stream.write_all(request.as_bytes()).await?;
+        let mut response = String::new();
+        stream.read_to_string(&mut response).await?;
+        Ok(response)
+    })
+    .await
+    .expect("timed out waiting for a response")
+}
+
+fn assert_health_ok(response: &str) {
+    assert!(
+        response.starts_with("HTTP/1.1 200") && response.ends_with("OK"),
+        "unexpected response: {response}"
+    );
+}
+
+fn forward_request(namespace: &str, kind: TargetKind, name: &str, port: u16) -> ForwardRequest {
+    ForwardRequest {
+        namespace: namespace.into(),
+        kind,
+        name: name.into(),
+        remote_port: port,
+        local_port: 0,
+    }
+}
+
+/// Forwards to a running CoreDNS pod of the cluster (read-only): its health
+/// endpoint answers on 8080, and nothing listens on port 1.
+#[tokio::test]
+async fn port_forward_reaches_a_pod_and_reports_refused_ports() {
+    if !enabled() {
+        return;
+    }
+    let (_clusters, client) = connect().await;
+    let pods: Api<Pod> = Api::namespaced(client.clone(), "kube-system");
+    let coredns = pods
+        .list(&ListParams::default().labels("k8s-app=kube-dns"))
+        .await
+        .unwrap()
+        .items
+        .into_iter()
+        .find(|p| p.status.as_ref().and_then(|s| s.phase.as_deref()) == Some("Running"))
+        .expect("a running CoreDNS pod")
+        .name_any();
+
+    let forward = Forward::start(
+        client.clone(),
+        forward_request("kube-system", TargetKind::Pod, &coredns, 8080),
+    )
+    .await
+    .unwrap();
+    let port = forward.local_port();
+    let (sink, mut rx) = channel_sink::<ForwardStatus>();
+    let task = tokio::spawn(run_forward(forward, sink));
+    let first = wait_for(&mut rx, |_| true).await;
+    assert_eq!(
+        (first.pod.as_str(), first.pod_port),
+        (coredns.as_str(), 8080)
+    );
+
+    assert_health_ok(&http_get(port, "/health").await.unwrap());
+    // Several connections at once each get their own stream.
+    let parallel = futures::future::join_all((0..5).map(|_| http_get(port, "/health"))).await;
+    for response in parallel {
+        assert_health_ok(&response.unwrap());
+    }
+    let status = wait_for(&mut rx, |s| s.total == 6 && s.active == 0).await;
+    assert_eq!(status.error, None);
+
+    // A forward to a closed port starts (the pod runs) but its connections fail.
+    let refused = Forward::start(
+        client.clone(),
+        forward_request("kube-system", TargetKind::Pod, &coredns, 1),
+    )
+    .await
+    .unwrap();
+    let refused_port = refused.local_port();
+    let (refused_sink, mut refused_rx) = channel_sink::<ForwardStatus>();
+    let refused_task = tokio::spawn(run_forward(refused, refused_sink));
+    let response = http_get(refused_port, "/").await.unwrap_or_default();
+    assert!(!response.starts_with("HTTP/"), "got a response: {response}");
+    let failed = wait_for(&mut refused_rx, |s| s.error.is_some()).await;
+    let error = failed.error.unwrap();
+    assert_eq!(serde_json::to_value(error.code).unwrap(), "forward_failed");
+    assert!(error.message.contains(&coredns), "{}", error.message);
+    refused_task.abort();
+
+    // The forward ends once its subscriber is gone, and frees the port.
+    drop(rx);
+    let _ = http_get(port, "/health").await;
+    tokio::time::timeout(TIMEOUT, task)
+        .await
+        .expect("forward did not stop")
+        .unwrap();
+    assert!(TcpStream::connect(("127.0.0.1", port)).await.is_err());
+
+    // Starting on a port that is in use fails up front.
+    let holder = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let mut busy = forward_request("kube-system", TargetKind::Pod, &coredns, 8080);
+    busy.local_port = holder.local_addr().unwrap().port();
+    let err = Forward::start(client.clone(), busy).await.err().unwrap();
+    assert!(err.to_string().contains("already in use"), "{err}");
+}
+
+/// CoreDNS pods serving only their health endpoint, using the image the
+/// cluster already has.
+fn health_pod(namespace: &str, name: &str, image: &str) -> Pod {
+    serde_json::from_value(serde_json::json!({
+        "metadata": { "name": name, "namespace": namespace, "labels": { "app": "health" } },
+        "spec": {
+            "terminationGracePeriodSeconds": 0,
+            "volumes": [{ "name": "config", "configMap": { "name": "corefile" } }],
+            "containers": [{
+                "name": "coredns",
+                "image": image,
+                "imagePullPolicy": "IfNotPresent",
+                "args": ["-conf", "/etc/coredns/Corefile"],
+                "ports": [{ "name": "health", "containerPort": 8080 }],
+                "readinessProbe": {
+                    "httpGet": { "path": "/health", "port": "health" },
+                    "periodSeconds": 1
+                },
+                "volumeMounts": [{ "name": "config", "mountPath": "/etc/coredns" }]
+            }]
+        }
+    }))
+    .unwrap()
+}
+
+async fn wait_ready(pods: &Api<Pod>, name: &str) {
+    tokio::time::timeout(TIMEOUT, async {
+        loop {
+            let pod = pods.get(name).await.unwrap();
+            let ready = pod
+                .status
+                .and_then(|s| s.conditions)
+                .unwrap_or_default()
+                .iter()
+                .any(|c| c.type_ == "Ready" && c.status == "True");
+            if ready {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .expect("pod did not become ready");
+}
+
+#[tokio::test]
+async fn port_forward_to_a_service_moves_to_another_pod() {
+    if !enabled() {
+        return;
+    }
+    let (_clusters, client) = connect().await;
+    let image = Api::<Deployment>::namespaced(client.clone(), "kube-system")
+        .get("coredns")
+        .await
+        .unwrap()
+        .spec
+        .and_then(|s| s.template.spec)
+        .and_then(|s| s.containers.into_iter().next())
+        .and_then(|c| c.image)
+        .expect("CoreDNS image");
+    let ns = TestNamespaces::create(&client, "forward", 1).await;
+    let namespace = ns.names[0].as_str();
+
+    let corefile: ConfigMap = serde_json::from_value(serde_json::json!({
+        "metadata": { "name": "corefile", "namespace": namespace },
+        "data": { "Corefile": ".:1053 {\n    health :8080\n    whoami\n}\n" }
+    }))
+    .unwrap();
+    Api::<ConfigMap>::namespaced(client.clone(), namespace)
+        .create(&PostParams::default(), &corefile)
+        .await
+        .unwrap();
+    // The Service port maps to a named container port.
+    let service: Service = serde_json::from_value(serde_json::json!({
+        "metadata": { "name": "health", "namespace": namespace },
+        "spec": {
+            "selector": { "app": "health" },
+            "ports": [{ "name": "http", "port": 80, "targetPort": "health" }]
+        }
+    }))
+    .unwrap();
+    Api::<Service>::namespaced(client.clone(), namespace)
+        .create(&PostParams::default(), &service)
+        .await
+        .unwrap();
+    let pods: Api<Pod> = Api::namespaced(client.clone(), namespace);
+    for name in ["health-a", "health-b"] {
+        pods.create(&PostParams::default(), &health_pod(namespace, name, &image))
+            .await
+            .unwrap();
+    }
+    wait_ready(&pods, "health-a").await;
+    wait_ready(&pods, "health-b").await;
+
+    let forward = Forward::start(
+        client.clone(),
+        forward_request(namespace, TargetKind::Service, "health", 80),
+    )
+    .await
+    .unwrap();
+    let port = forward.local_port();
+    let (sink, mut rx) = channel_sink::<ForwardStatus>();
+    let task = tokio::spawn(run_forward(forward, sink));
+    let first = wait_for(&mut rx, |_| true).await;
+    assert_eq!(first.pod_port, 8080);
+    assert_health_ok(&http_get(port, "/health").await.unwrap());
+
+    // The pod serving the forward goes away: the next connection is sent to
+    // the other pod behind the Service.
+    pods.delete(
+        &first.pod,
+        &DeleteParams {
+            grace_period_seconds: Some(0),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    tokio::time::timeout(TIMEOUT, async {
+        while pods.get_opt(&first.pod).await.unwrap().is_some() {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .expect("pod was not deleted");
+
+    assert_health_ok(&http_get(port, "/health").await.unwrap());
+    let moved = wait_for(&mut rx, |s| s.total == 2 && s.active == 0).await;
+    assert_ne!(moved.pod, first.pod);
+    assert_eq!(moved.error, None);
+    task.abort();
 }
 
 /// Loads a view with many objects and reports timings.

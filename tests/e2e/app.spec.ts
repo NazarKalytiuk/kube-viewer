@@ -77,6 +77,55 @@ test("opens details, YAML and logs for a pod", async ({ page }) => {
   await expect(page.getByRole("tab", { name: "status" })).toHaveCount(0);
 });
 
+test("forwards pod ports that outlive the details panel until stopped", async ({ page }) => {
+  const mock = () => page.evaluate(() => (window as any).__KV_MOCK__.calls as { cmd: string; args: Record<string, any> }[]);
+  await rows(page).nth(2).click();
+  const section = page.getByRole("region", { name: "Port forwarding" });
+  await expect(section.getByLabel("Remote port")).toHaveValue("8080");
+  // The local port follows the chosen pod port until edited.
+  await section.getByLabel("Remote port").selectOption("9090");
+  await expect(section.getByLabel("Local port")).toHaveValue("9090");
+  await section.getByLabel("Remote port").selectOption("8080");
+  await expect(section.getByLabel("Local port")).toHaveValue("8080");
+  await section.getByRole("button", { name: "Forward", exact: true }).click();
+
+  const sidebar = page.getByRole("region", { name: "Port forwards" });
+  await expect(sidebar.getByText("localhost:8080")).toBeVisible();
+  await expect(sidebar.getByText("→ pod/pod-000002:8080 · team-2")).toBeVisible();
+  await expect(section.getByText("localhost:8080")).toBeVisible();
+
+  // The same local port again is reported, with a way out.
+  await section.getByRole("button", { name: "Forward", exact: true }).click();
+  await expect(section.getByText("Cannot forward")).toBeVisible();
+  await expect(section.getByText(/leave it empty to use any free port/)).toBeVisible();
+
+  // Any free port, for a port the pod does not declare.
+  await section.getByLabel("Remote port").selectOption("other");
+  await section.getByLabel("Remote port number").fill("5432");
+  await section.getByLabel("Local port").fill("");
+  await section.getByRole("button", { name: "Forward", exact: true }).click();
+  await expect(sidebar.getByText("localhost:49152")).toBeVisible();
+  await expect(sidebar.getByText("→ pod/pod-000002:5432 · team-2")).toBeVisible();
+  await expect(section.getByText("Cannot forward")).toHaveCount(0);
+
+  await sidebar.getByRole("button", { name: "Open localhost:8080 in browser" }).click();
+  await expect
+    .poll(async () => (await mock()).filter((c) => c.cmd === "plugin:opener|open_url").map((c) => c.args.url))
+    .toEqual(["http://localhost:8080/"]);
+
+  await page.evaluate(() => (window as any).__KV_MOCK__.failForwards("connection refused"));
+  await expect(sidebar.getByText("connection refused")).toHaveCount(2);
+
+  await page.getByRole("button", { name: "Close details" }).click();
+  await expect(sidebar.getByRole("listitem")).toHaveCount(2);
+
+  await sidebar.getByRole("button", { name: "Stop forwarding localhost:8080" }).click();
+  await expect(sidebar.getByRole("listitem")).toHaveCount(1);
+  await sidebar.getByRole("button", { name: "Stop forwarding localhost:49152" }).click();
+  await expect(sidebar).toHaveCount(0);
+  await expect.poll(async () => page.evaluate(() => (window as any).__KV_MOCK__.forwards.size)).toBe(0);
+});
+
 test("a failing context shows an actionable error and keeps the sidebar usable", async ({ page }) => {
   await expect(rows(page).first()).toBeVisible();
   await page.getByLabel("Context").selectOption("prod-eks");

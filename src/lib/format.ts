@@ -71,6 +71,12 @@ export function errorHint(error: AppError): string | null {
       return "The API server is unreachable. Check VPN/network and the server address in your kubeconfig.";
     case "kubeconfig":
       return "Fix the kubeconfig (KUBECONFIG or ~/.kube/config) and reload contexts.";
+    case "port_unavailable":
+      return "Another program uses this local port. Pick another one, or leave it empty to use any free port.";
+    case "target_unavailable":
+      return "Forwarding needs a running pod. Wait for it to start, or check that the Service selector matches running pods.";
+    case "forward_failed":
+      return "The pod refused the connection. Check that the container listens on this port.";
     default:
       return null;
   }

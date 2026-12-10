@@ -22,7 +22,9 @@ pub enum Attachment {
 }
 
 struct Entry {
-    context: String,
+    /// Context whose reconnect ends the subscription; `None` for those that
+    /// run until closed.
+    context: Option<String>,
     task: tokio::task::AbortHandle,
     attachment: Attachment,
 }
@@ -34,11 +36,33 @@ pub struct Subscriptions {
 }
 
 impl Subscriptions {
-    /// Spawns a subscription task and returns its id. The entry removes
-    /// itself when the task ends on its own (e.g. the subscriber went away).
+    /// Spawns a subscription task bound to its context's connection and
+    /// returns its id: it also ends when the context reconnects (views,
+    /// detail, logs). The entry removes itself when the task ends on its own
+    /// (e.g. the subscriber went away).
     pub fn spawn(
         self: &Arc<Self>,
         context: &str,
+        attachment: Attachment,
+        task: BoxFuture<'static, ()>,
+    ) -> u64 {
+        self.insert(Some(context.to_string()), attachment, task)
+    }
+
+    /// Spawns a subscription that keeps running when its context reconnects,
+    /// until it is closed or the frontend reloads. For work the user starts
+    /// and stops explicitly (port forwards), which holds its own client.
+    pub fn spawn_until_closed(
+        self: &Arc<Self>,
+        attachment: Attachment,
+        task: BoxFuture<'static, ()>,
+    ) -> u64 {
+        self.insert(None, attachment, task)
+    }
+
+    fn insert(
+        self: &Arc<Self>,
+        context: Option<String>,
         attachment: Attachment,
         task: BoxFuture<'static, ()>,
     ) -> u64 {
@@ -60,7 +84,7 @@ impl Subscriptions {
         entries.insert(
             id,
             Entry {
-                context: context.to_string(),
+                context,
                 task: handle.abort_handle(),
                 attachment,
             },
@@ -85,7 +109,7 @@ impl Subscriptions {
             .lock()
             .expect("subscriptions poisoned")
             .retain(|_, e| {
-                let keep = e.context != context;
+                let keep = e.context.as_deref() != Some(context);
                 if !keep {
                     e.task.abort();
                 }
@@ -145,6 +169,21 @@ mod tests {
         subs.close_context("a");
         assert_eq!(subs.active(), 1);
         subs.close(b);
+        assert_eq!(subs.active(), 0);
+    }
+
+    #[tokio::test]
+    async fn until_closed_survives_reconnects_but_not_close_all() {
+        let subs = Arc::new(Subscriptions::default());
+        let forward = subs.spawn_until_closed(Attachment::None, futures::future::pending().boxed());
+        subs.close_context("a");
+        assert_eq!(subs.active(), 1);
+        subs.close_all();
+        assert_eq!(subs.active(), 0);
+        let forward_again =
+            subs.spawn_until_closed(Attachment::None, futures::future::pending().boxed());
+        assert_ne!(forward, forward_again);
+        subs.close(forward_again);
         assert_eq!(subs.active(), 0);
     }
 }

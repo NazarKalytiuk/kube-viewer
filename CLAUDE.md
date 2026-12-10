@@ -14,10 +14,11 @@ Tauri 2 + Rust (`src-tauri`) + Solid 1.9 + Tailwind 4 (`src`). macOS first. Read
   - `download` exports via a k-way merge into a `.partial` file, then renames it.
 
   Logs are always fetched with `timestamps=true`. Time formatting happens in Rust (`timefmt`) for the viewer and for exports alike.
-- **Subscriptions** (`open_view`, `open_detail`, `open_logs`, `download_logs`):
+- **Subscriptions** (`open_view`, `open_detail`, `open_logs`, `download_logs`, `start_port_forward`):
   - They are tasks in `subscriptions.rs`.
   - The frontend must call `close()` in `onCleanup`.
   - Backend tasks must end when their sink returns `false`.
+  - Port forwards use `spawn_until_closed`: they survive a context reconnect and belong to the `portForwards` store, not to a component. They listen on loopback only.
 - **Adding a resource kind takes four changes:**
   1. a variant in `ResourceKind`, plus its columns;
   2. a `with_kind!` arm;

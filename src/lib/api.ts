@@ -10,6 +10,9 @@ import type {
   DownloadEvent,
   DownloadRequest,
   FindResult,
+  ForwardOpened,
+  ForwardRequest,
+  ForwardStatus,
   KindInfo,
   LineWindow,
   LogOpened,
@@ -121,6 +124,16 @@ export const api = {
   },
 
   defaultLogPath: (fileName: string) => invoke<string>("default_log_path", { fileName }),
+
+  /** Runs until closed: reconnecting its context does not stop it. */
+  async startPortForward(
+    params: { context: string; request: ForwardRequest },
+    onStatus: (status: ForwardStatus) => void,
+  ): Promise<ForwardOpened & Subscription> {
+    const channel = new Channel<ForwardStatus>(onStatus);
+    const opened = await invoke<ForwardOpened>("start_port_forward", { ...params, onStatus: channel });
+    return { ...opened, ...subscription(opened.id) };
+  },
 
   revealSecret: (context: string, namespace: string, name: string) =>
     invoke<Record<string, string>>("reveal_secret", { context, namespace, name }),

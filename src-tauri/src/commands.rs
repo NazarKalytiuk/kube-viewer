@@ -20,6 +20,7 @@ use crate::logs::download::{
 use crate::logs::session::{LogRequest, LogStatus, run_log_session};
 use crate::logs::store::{LogQuery, LogStore};
 use crate::logs::timefmt::{TimeFormatter, TimeMode};
+use crate::portforward::{Forward, ForwardRequest, ForwardStatus, run_forward};
 use crate::resources::{Column, ResourceKind, Row, SortSpec, columns_for};
 use crate::shell_env::login_env;
 use crate::subscriptions::{Attachment, Subscriptions};
@@ -544,6 +545,34 @@ pub fn default_log_path(file_name: String) -> AppResult<String> {
         n += 1;
     }
     Ok(candidate.display().to_string())
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForwardOpened {
+    id: u64,
+    local_port: u16,
+}
+
+/// Starts forwarding a local port to a pod or Service. The forward keeps
+/// running when its context reconnects; it stops on `close_subscription`
+/// (or a frontend reload).
+#[tauri::command]
+pub async fn start_port_forward(
+    state: State<'_, AppState>,
+    context: String,
+    request: ForwardRequest,
+    on_status: Channel<ForwardStatus>,
+) -> AppResult<ForwardOpened> {
+    let client = state.clusters.client(&context).await?;
+    let forward = Forward::start(client, request).await?;
+    let local_port = forward.local_port();
+    let task = run_forward(forward, sink(on_status)).boxed();
+    let id = state
+        .subscriptions
+        .spawn_until_closed(Attachment::None, task);
+    tracing::info!(id, context, local_port, "port forward started");
+    Ok(ForwardOpened { id, local_port })
 }
 
 #[tauri::command]

@@ -2,6 +2,7 @@ import { For, Show, createMemo, createSignal } from "solid-js";
 import { authLabel } from "../lib/format";
 import type { KindInfo } from "../lib/types";
 import { session } from "../stores/session";
+import { ActiveForwards } from "./PortForwards";
 import { UpdateStatus } from "./UpdateStatus";
 
 export function Sidebar() {
@@ -79,6 +80,8 @@ export function Sidebar() {
           )}
         </For>
       </nav>
+
+      <ActiveForwards />
 
       <div class="space-y-2 border-t border-line p-2">
         <button class="w-full rounded px-2 py-1 text-left text-muted hover:bg-hover" onClick={() => void session.loadContexts()}>

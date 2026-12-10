@@ -5,6 +5,11 @@ Each release section becomes the GitHub Release notes and the "What’s new" tex
 
 ## Unreleased
 
+- Port forwarding: forward a local port to a pod or a Service from the Status tab of its details. Pick a declared port (or any port of a pod), and a local port or any free one.
+  - Forwards listen on localhost only and keep running while you browse other objects and contexts, until you stop them.
+  - The sidebar lists them, with the pod they reach, open connections and the last error, plus **Open in browser** and **Stop**.
+  - A Service forward moves to another pod behind the Service when its pod goes away, for example during a rollout.
+
 ## 0.1.2 — 2026-11-28
 
 - Fixed: logs no longer flicker while opening or when you change how much history is loaded. Lines no longer flash empty while the history streams in or new lines arrive.

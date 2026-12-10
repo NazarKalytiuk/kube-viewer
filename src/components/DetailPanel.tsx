@@ -1,9 +1,10 @@
 import { For, Match, Show, Suspense, Switch, createMemo, createSignal, lazy, onCleanup, onMount } from "solid-js";
 import { api, toAppError, type Subscription } from "../lib/api";
 import { formatAge, formatTimestamp, nowSeconds } from "../lib/format";
-import type { AppError, Detail, ResourceKind } from "../lib/types";
+import type { AppError, Detail, ForwardKind, ResourceKind } from "../lib/types";
 import { ErrorNotice } from "./ErrorNotice";
 import { LogsView } from "./LogsView";
+import { ForwardPorts } from "./PortForwards";
 
 // CodeMirror is most of the bundle; load it only when the YAML tab opens.
 const YamlView = lazy(() => import("./YamlView").then((m) => ({ default: m.YamlView })));
@@ -145,6 +146,9 @@ export function DetailPanel(props: DetailPanelProps) {
 }
 
 function StatusTab(props: { detail: Detail; kind: ResourceKind; context: string }) {
+  // Pods can forward any port; Services only the ports they define.
+  const forwardKind = (): ForwardKind | null =>
+    props.kind === "pods" ? "pod" : props.kind === "services" && props.detail.ports.length ? "service" : null;
   return (
     <div class="selectable h-full space-y-4 overflow-auto p-3">
       <For each={props.detail.sections.filter((s) => s.fields.length > 0)}>
@@ -167,6 +171,16 @@ function StatusTab(props: { detail: Detail; kind: ResourceKind; context: string 
 
       <Show when={props.kind === "secrets" && props.detail.namespace}>
         <SecretValues context={props.context} namespace={props.detail.namespace!} name={props.detail.name} />
+      </Show>
+
+      <Show when={forwardKind() && props.detail.namespace}>
+        <ForwardPorts
+          context={props.context}
+          kind={forwardKind()!}
+          namespace={props.detail.namespace!}
+          name={props.detail.name}
+          ports={props.detail.ports}
+        />
       </Show>
 
       <Show when={props.detail.conditions.length}>

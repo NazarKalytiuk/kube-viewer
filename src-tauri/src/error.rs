@@ -23,6 +23,14 @@ pub enum ErrorCode {
     Api,
     /// Unknown view/subscription id or invalid argument from the frontend.
     InvalidRequest,
+    /// A local port cannot be listened on (in use, or not allowed).
+    PortUnavailable,
+    /// No running pod to forward to: the pod is not running, or a Service
+    /// has no selector or no running pod behind it.
+    TargetUnavailable,
+    /// The pod refused or broke a forwarded connection (for example,
+    /// nothing listens on the port).
+    ForwardFailed,
     /// Bug or unexpected internal failure.
     Internal,
 }
@@ -42,6 +50,12 @@ pub enum AppError {
     InvalidRequest(String),
 
     #[error("{0}")]
+    PortUnavailable(String),
+
+    #[error("{0}")]
+    TargetUnavailable(String),
+
+    #[error("{0}")]
     Internal(String),
 }
 
@@ -51,6 +65,8 @@ impl AppError {
             AppError::Kubeconfig(_) => ErrorCode::Kubeconfig,
             AppError::Connect(_) => ErrorCode::Connect,
             AppError::InvalidRequest(_) => ErrorCode::InvalidRequest,
+            AppError::PortUnavailable(_) => ErrorCode::PortUnavailable,
+            AppError::TargetUnavailable(_) => ErrorCode::TargetUnavailable,
             AppError::Internal(_) => ErrorCode::Internal,
             AppError::Kube(err) => kube_error_code(err),
         }

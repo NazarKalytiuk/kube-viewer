@@ -14,6 +14,14 @@ for (const scheme of ["light", "dark"] as const) {
     await page.locator('[role="row"][aria-rowindex]').nth(0).click();
     await page.getByText("Conditions").waitFor();
     await page.screenshot({ path: `${process.env.SCREENS}/detail-${scheme}.png` });
+    const forwarding = page.getByRole("region", { name: "Port forwarding" });
+    await forwarding.getByRole("button", { name: "Forward", exact: true }).click();
+    await page.getByRole("region", { name: "Port forwards" }).waitFor();
+    await forwarding.getByLabel("Remote port").selectOption("9090");
+    await forwarding.getByLabel("Local port").fill("3000");
+    await forwarding.getByRole("button", { name: "Forward", exact: true }).click();
+    await forwarding.getByText("Cannot forward").waitFor();
+    await page.screenshot({ path: `${process.env.SCREENS}/forwards-${scheme}.png` });
     await page.getByRole("tab", { name: "YAML" }).click();
     await page.locator(".cm-content").waitFor();
     await page.screenshot({ path: `${process.env.SCREENS}/yaml-${scheme}.png` });
