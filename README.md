@@ -1,5 +1,7 @@
 # KubeViewer
 
+> **This version is frozen.** The Tauri app is no longer developed. Development continues in a new native version built with GPUI.
+
 A fast, read-only Kubernetes cluster viewer for macOS. Tauri 2 + Rust + Solid.
 It is built to stay smooth on very large clusters: 100k-object views load in about a second and scroll without lag.
 
